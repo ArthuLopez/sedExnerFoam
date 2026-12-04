@@ -72,78 +72,51 @@ else if (ABorder==1)
     }
 }
 
-if (filterExner)
+if (filterExner && bed.bedMotion())
 {
-    if (projectedGlobalEdgeCount(meshProj) > 0)
+
+    if (meshProj.nInternalEdges() > 0)
     {
-        const scalar dl = projectedMinEdgeDistance(meshProj);
 
-        scalar Kex = Foam::sqr(dl) * alphaExn;
-
-        if (filterExnerType == "implicitBiharmonic")
-        {
-            dH.primitiveFieldRef() = implicitBiharmonicFilter
-            (
-                dH.primitiveField(),
-                alphaExn,
-                dl,
-                meshProj,
-                SfProj,
-                xFacesProj,
-                LeProj,
-                owner,
-                neighbour,
-                dH
-            );
-        }
-        else if (filterExnerType == "dZDiffusive")
+        if (filterExnerType == "dZDiffusive")
         {
 
             dH.primitiveFieldRef() =
-            filterField(
-                NExn,
-                Kex,
-                dH.primitiveFieldRef(),
-                meshProj,
-                SfProj,
-                xFacesProj,
-                LeProj,
-                owner,
-                neighbour,
-                dH);
+            filterField(NExn, alphaExn, dH.primitiveFieldRef(), meshProj);
         }
         else if (filterExnerType == "JohnsonZyserman")
         {
 
-            scalarField zB(aMesh.areaCentres().component(vector::Z));
-            zB += dH.primitiveFieldRef();
+            scalarField zBprev(aMesh.areaCentres().component(vector::Z));
+            scalarField zBnext = zBprev + dH.primitiveFieldRef();
 
-            scalarField zBsm = filterField(
-                1,
-                Kex,
-                zB,
-                meshProj,
-                SfProj,
-                xFacesProj,
-                LeProj,
-                owner,
-                neighbour,
-                dH);
+            for (label outerIter = 0; outerIter < NouterExn; ++outerIter)
+            {
+                // Predictor: smooth the bed level
+                scalarField zBsm = filterField(1, alphaExn, zBnext, meshProj);
 
-            scalarField dz = zB - zBsm;
+                // Calculate residual
+                scalarField dz = zBnext - zBsm;
 
-            dH.primitiveFieldRef() +=
-            filterField(
-                NExn,
-                Kex,
-                dz,
-                meshProj,
-                SfProj,
-                xFacesProj,
-                LeProj,
-                owner,
-                neighbour,
-                dH) - dz;
+                // Corrector: filter the residual N times
+                scalarField dzSm = filterField(NExn, alphaExn, dz, meshProj);
+
+                // Reconstruct the filtered bed level
+                zBnext = zBsm + dzSm;
+            }
+
+            dH.primitiveFieldRef() = zBnext - zBprev;
+        }
+        else if (filterExnerType == "biharmonic")
+        {
+
+            scalarField zBprev(aMesh.areaCentres().component(vector::Z));
+            scalarField zBnext = zBprev + dH.primitiveFieldRef();
+
+            scalarField zBsm = biharmonicFilter(NExn, alphaExn, zBnext, meshProj);
+
+            dH.primitiveFieldRef() = zBsm - zBprev;
+
         }
     }
 }
@@ -179,5 +152,5 @@ if (filterExner)
 if (bed.bedMotion())
 {
     #include "meshMove.H"
-    #include "checkCellInversion.H"
+    mesh.checkMesh(true);
 }

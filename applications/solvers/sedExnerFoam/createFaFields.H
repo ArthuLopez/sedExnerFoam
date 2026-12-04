@@ -160,11 +160,14 @@ autoPtr<labelList> fixedPatchPointLabelsPtr;
 // default is 0, euler explicit
 label ABorder = 0;
 
+scalar morphodynamicStartTime = bedloadProperties.lookupOrDefault<scalar>("morphoStart", 0.0);
+
 // filter or not different bed variables, on off in bedloadProperties
 bool filterExner = false;
 
 scalar alphaExn = 0.1;  // filter coefficient for bed elevation increment
 label NExn = 3;  // number of filtering iterations for bed elevation increment
+label NouterExn = 1;  // number of outer iterations for bed elevation increment (JZ)
 
 word filterExnerType("none");
 
@@ -213,34 +216,32 @@ if (bed.exist())
                     filterExnerDict.lookupOrDefault<scalar>("alpha", 0.1);
                 NExn =
                     filterExnerDict.lookupOrDefault<label>("Nfilt", 3);
+                
+                NouterExn =
+                    filterExnerDict.lookupOrDefault<label>("Nouter", 1);
 
                 Info << "filterExner type:"
                      << " Johnson and Zyserman with : alpha = "
-                     << alphaExn << ", Nfilt = " << NExn << endl;
-            }
-            else if (filterExnerType == "implicitBiharmonic")
+                     << alphaExn << ", Nfilt = " << NExn << ", Nouter = " << NouterExn << endl;
+            } 
+            else if (filterExnerType == "biharmonic")
             {
                 alphaExn =
                     filterExnerDict.lookupOrDefault<scalar>("alpha", 0.1);
+                NExn =
+                    filterExnerDict.lookupOrDefault<label>("Nfilt", 3);
 
-                if (alphaExn < 0)
-                {
-                    FatalError << "in bedloadProperties/filterExner,"
-                        << " alpha must be non-negative for "
-                        << "implicitBiharmonic" << endl;
-                    Info << abort(FatalError) << endl;
-                }
-
-                Info << "filterExner type: implicit biharmonic with "
-                     << "alpha = " << alphaExn << endl;
+                Info << "filterExner type:"
+                     << " biharmonic with : alpha = "
+                     << alphaExn << ", Nfilt = "
+                     << NExn << endl;
             }
             else
             {
                 FatalError << "in bedloadProperties/filterExner,"
                     << "wrong keyword for entry type "
                     << filterExnerType
-                    << "\nvalid options are: none, dZDiffusive, "
-                    << "JohnsonZyserman, implicitBiharmonic"
+                    << "\nvalid options are: none, dZDiffusive JohnsonZyserman"
                     << endl;
                 Info << abort(FatalError) << endl;
             }

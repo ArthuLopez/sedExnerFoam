@@ -20,450 +20,260 @@ License
 
 \*---------------------------------------------------------------------------*/
 
-#include "coupledFaPatch.H"
-
-inline label projectedGlobalEdgeCount(const projectedFaMesh& meshProj)
-{
-    label localCount = meshProj.nInternalEdges();
-
-    forAll(meshProj.mesh().boundary(), patchi)
-    {
-        const faPatch& patch = meshProj.mesh().boundary()[patchi];
-        if (patch.coupled())
-        {
-            localCount += patch.size();
-        }
-    }
-
-    return returnReduce(localCount, sumOp<label>());
-}
-
-
-inline scalar projectedMinEdgeDistance(const projectedFaMesh& meshProj)
-{
-    const vectorField& xFacesProj = meshProj.areaCentres();
-    const labelList& owner = meshProj.edgeOwner();
-    const labelList& neighbour = meshProj.edgeNeighbour();
-
-    scalar localMin = VGREAT;
-
-    for (label edgei = 0; edgei < meshProj.nInternalEdges(); edgei++)
-    {
-        const scalar distance = Foam::mag
-        (
-            xFacesProj[neighbour[edgei]] - xFacesProj[owner[edgei]]
-        );
-
-        if (distance > VSMALL)
-        {
-            localMin = min(localMin, distance);
-        }
-    }
-
-    forAll(meshProj.mesh().boundary(), patchi)
-    {
-        const faPatch& patch = meshProj.mesh().boundary()[patchi];
-        if (not patch.coupled())
-        {
-            continue;
-        }
-
-        const coupledFaPatch& coupledPatch =
-            refCast<const coupledFaPatch>(patch);
-        const tmp<vectorField> tDelta = coupledPatch.delta();
-        const vectorField& delta = tDelta();
-
-        forAll(patch, patchEdgei)
-        {
-            const scalar distance = Foam::mag
-            (
-                meshProj.project(delta[patchEdgei])
-            );
-
-            if (distance > VSMALL)
-            {
-                localMin = min(localMin, distance);
-            }
-        }
-    }
-
-    const scalar globalMin = returnReduce(localMin, minOp<scalar>());
-    return globalMin == VGREAT ? scalar(0) : globalMin;
-}
-
-template<class Field, class ExchangeField>
-inline Field filterField(
-    const label N,
-    const scalar Kex,
+template<class Field>
+inline Field calculateLaplacian
+(
     const Field& value,
-    const projectedFaMesh& meshProj,
-    const scalarField& SfProj,
-    const vectorField& xFacesProj,
-    const vectorField& LeProj,
-    const labelList& owner,
-    const labelList& neighbour,
-    ExchangeField& exchangeField)
+    const projectedFaMesh& meshProj
+)
 {
     typedef typename Field::value_type valueType;
 
-    Field returnValue(value);
-    Field exchangeOriginal(exchangeField.primitiveField());
+    Field laplValue(value);
+    laplValue = Zero;
 
-    for (label j = 0; j < N; j++)
-    {
-        Field laplValue(value);
-        laplValue = Zero;
+    const scalarField& SfProj = meshProj.S();
+    const vectorField& xFacesProj = meshProj.areaCentres();
+    const vectorField& LeProj = meshProj.Le();
 
-        exchangeField.primitiveFieldRef() = returnValue;
-        exchangeField.correctBoundaryConditions();
-
-        for (label edgei = 0; edgei < meshProj.nInternalEdges(); edgei++)
-        {
-            const vector Xon =
-                xFacesProj[neighbour[edgei]] - xFacesProj[owner[edgei]];
-            const scalar XonMagSqr = Foam::magSqr(Xon);
-
-            if (XonMagSqr <= VSMALL)
-            {
-                continue;
-            }
-
-            const valueType graddVe =
-                (((returnValue[neighbour[edgei]] - returnValue[owner[edgei]])
-                  * (Xon & LeProj[edgei]))
-                 / XonMagSqr);
-
-            laplValue[owner[edgei]] +=
-                (Kex / SfProj[owner[edgei]]) * graddVe;
-            laplValue[neighbour[edgei]] -=
-                (Kex / SfProj[neighbour[edgei]]) * graddVe;
-        }
-
-        forAll(meshProj.mesh().boundary(), patchi)
-        {
-            const faPatch& patch = meshProj.mesh().boundary()[patchi];
-            if (not patch.coupled())
-            {
-                continue;
-            }
-
-            const coupledFaPatch& coupledPatch =
-                refCast<const coupledFaPatch>(patch);
-            const tmp<vectorField> tDelta = coupledPatch.delta();
-            const vectorField& delta = tDelta();
-            const auto& valueBound = exchangeField.boundaryField()[patchi];
-
-            label edgei = patch.start();
-            forAll(patch, patchEdgei)
-            {
-                const label own = owner[edgei];
-                const vector Xon = meshProj.project(delta[patchEdgei]);
-                const scalar XonMagSqr = Foam::magSqr(Xon);
-
-                if (XonMagSqr > VSMALL)
-                {
-                    const valueType graddVe =
-                        ((valueBound[patchEdgei] - returnValue[own])
-                         * (Xon & LeProj[edgei]))
-                       / XonMagSqr;
-
-                    laplValue[own] +=
-                        (Kex / SfProj[own]) * graddVe;
-                }
-
-                edgei++;
-            }
-        }
-
-        returnValue += laplValue;
-    }
-
-    exchangeField.primitiveFieldRef() = exchangeOriginal;
-    exchangeField.correctBoundaryConditions();
-
-    return returnValue;
-}
-
-
-// Projected finite-volume Laplacian used by the implicit biharmonic filter.
-// The edge contribution is shared with opposite signs by its two adjacent
-// faces, so the area-integrated result is conservative. Clipping negative
-// non-orthogonal weights keeps this graph Laplacian negative semi-definite,
-// which is required by the conjugate-gradient solve below.
-inline scalarField projectedLaplacian
-(
-    const scalarField& value,
-    const projectedFaMesh& meshProj,
-    const scalarField& SfProj,
-    const vectorField& xFacesProj,
-    const vectorField& LeProj,
-    const labelList& owner,
-    const labelList& neighbour,
-    areaScalarField& exchangeField
-)
-{
-    scalarField laplValue(value.size(), Zero);
-
-    exchangeField.primitiveFieldRef() = value;
-    exchangeField.correctBoundaryConditions();
+    const labelList& owner = meshProj.edgeOwner();
+    const labelList& neighbour = meshProj.edgeNeighbour();
 
     for (label edgei = 0; edgei < meshProj.nInternalEdges(); edgei++)
     {
-        const label own = owner[edgei];
-        const label nei = neighbour[edgei];
-        const vector Xon = xFacesProj[nei] - xFacesProj[own];
-        const scalar XonMagSqr = Foam::magSqr(Xon);
+        const vector Xon =
+            xFacesProj[neighbour[edgei]]
+          - xFacesProj[owner[edgei]];
 
-        if (XonMagSqr <= VSMALL)
-        {
-            continue;
-        }
+        const valueType gradValue =
+            (
+                (value[neighbour[edgei]] - value[owner[edgei]])
+              * (Xon & LeProj[edgei])
+            )
+          / Foam::magSqr(Xon);
 
-        const scalar edgeWeight = max
-        (
-            (Xon & LeProj[edgei])/XonMagSqr,
-            scalar(0)
-        );
-        const scalar edgeFlux =
-            edgeWeight*(value[nei] - value[own]);
+        laplValue[owner[edgei]] +=
+            gradValue / SfProj[owner[edgei]];
 
-        laplValue[own] += edgeFlux/SfProj[own];
-        laplValue[nei] -= edgeFlux/SfProj[nei];
-    }
-
-    forAll(meshProj.mesh().boundary(), patchi)
-    {
-        const faPatch& patch = meshProj.mesh().boundary()[patchi];
-        if (not patch.coupled())
-        {
-            continue;
-        }
-
-        const coupledFaPatch& coupledPatch =
-            refCast<const coupledFaPatch>(patch);
-        const tmp<vectorField> tDelta = coupledPatch.delta();
-        const vectorField& delta = tDelta();
-        const auto& valueBound = exchangeField.boundaryField()[patchi];
-
-        label edgei = patch.start();
-        forAll(patch, patchEdgei)
-        {
-            const label own = owner[edgei];
-            const vector Xon = meshProj.project(delta[patchEdgei]);
-            const scalar XonMagSqr = Foam::magSqr(Xon);
-
-            if (XonMagSqr > VSMALL)
-            {
-                const scalar edgeWeight = max
-                (
-                    (Xon & LeProj[edgei])/XonMagSqr,
-                    scalar(0)
-                );
-                const scalar edgeFlux =
-                    edgeWeight*(valueBound[patchEdgei] - value[own]);
-
-                laplValue[own] += edgeFlux/SfProj[own];
-            }
-
-            edgei++;
-        }
+        laplValue[neighbour[edgei]] -=
+            gradValue / SfProj[neighbour[edgei]];
     }
 
     return laplValue;
 }
 
-
-inline scalar projectedAreaDot
+template<class Field>
+inline Field filterField
 (
-    const scalarField& lhs,
-    const scalarField& rhs,
-    const scalarField& SfProj
-)
-{
-    scalar localSum = 0;
-
-    forAll(lhs, facei)
-    {
-        localSum += Foam::mag(SfProj[facei])*lhs[facei]*rhs[facei];
-    }
-
-    return returnReduce(localSum, sumOp<scalar>());
-}
-
-
-inline scalarField applyImplicitBiharmonicOperator
-(
-    const scalarField& value,
-    const scalar coefficient,
-    const projectedFaMesh& meshProj,
-    const scalarField& SfProj,
-    const vectorField& xFacesProj,
-    const vectorField& LeProj,
-    const labelList& owner,
-    const labelList& neighbour,
-    areaScalarField& exchangeField
-)
-{
-    const scalarField laplValue = projectedLaplacian
-    (
-        value,
-        meshProj,
-        SfProj,
-        xFacesProj,
-        LeProj,
-        owner,
-        neighbour,
-        exchangeField
-    );
-    const scalarField laplLaplValue = projectedLaplacian
-    (
-        laplValue,
-        meshProj,
-        SfProj,
-        xFacesProj,
-        LeProj,
-        owner,
-        neighbour,
-        exchangeField
-    );
-
-    scalarField result(value);
-    result += coefficient*laplLaplValue;
-
-    return result;
-}
-
-
-inline scalarField implicitBiharmonicFilter
-(
-    const scalarField& value,
+    const label N,
     const scalar alpha,
-    const scalar dl,
-    const projectedFaMesh& meshProj,
-    const scalarField& SfProj,
-    const vectorField& xFacesProj,
-    const vectorField& LeProj,
-    const labelList& owner,
-    const labelList& neighbour,
-    areaScalarField& exchangeField
+    const Field& value,
+    const projectedFaMesh& meshProj
 )
 {
-    if
-    (
-        alpha <= 0
-     || projectedGlobalEdgeCount(meshProj) == 0
-    )
+    Field returnValue(value);
+
+    const vectorField& xFacesProj = meshProj.areaCentres();
+
+    const labelList& owner = meshProj.edgeOwner();
+    const labelList& neighbour = meshProj.edgeNeighbour();
+
+    scalar dl = Foam::VGREAT;
+
+    for (label edgei = 0; edgei < meshProj.nInternalEdges(); edgei++)
     {
-        return value;
-    }
-
-    // Solve (I + alpha*dl^4*L^2) valueFiltered = value with CG.
-    const scalar coefficient = alpha*Foam::sqr(Foam::sqr(dl));
-    const scalarField input(value);
-    scalarField filtered(input);
-    scalarField residual(value.size(), Zero);
-    scalarField direction(value.size(), Zero);
-
-    const scalarField applied = applyImplicitBiharmonicOperator
-    (
-        filtered,
-        coefficient,
-        meshProj,
-        SfProj,
-        xFacesProj,
-        LeProj,
-        owner,
-        neighbour,
-        exchangeField
-    );
-
-    residual = input - applied;
-    direction = residual;
-
-    scalar residual2 = projectedAreaDot(residual, residual, SfProj);
-    const scalar initialResidual2 = residual2;
-    const scalar tolerance = 1e-10;
-    const label maxIter = 1000;
-    label iter = 0;
-
-    while
-    (
-        iter < maxIter
-     && residual2 > VSMALL
-     && Foam::sqrt(residual2/initialResidual2) > tolerance
-    )
-    {
-        const scalarField appliedDirection = applyImplicitBiharmonicOperator
+        scalar newdl = Foam::mag
         (
-            direction,
-            coefficient,
-            meshProj,
-            SfProj,
-            xFacesProj,
-            LeProj,
-            owner,
-            neighbour,
-            exchangeField
+            xFacesProj[neighbour[edgei]]
+          - xFacesProj[owner[edgei]]
         );
 
-        const scalar denominator = projectedAreaDot
-        (
-            direction,
-            appliedDirection,
-            SfProj
-        );
-
-        if (denominator <= VSMALL)
+        if (newdl < dl)
         {
-            break;
+            dl = newdl;
         }
-
-        const scalar step = residual2/denominator;
-        filtered += step*direction;
-        residual -= step*appliedDirection;
-
-        const scalar newResidual2 =
-            projectedAreaDot(residual, residual, SfProj);
-        const scalar beta = newResidual2/residual2;
-        direction = residual + beta*direction;
-        residual2 = newResidual2;
-        iter++;
     }
 
-    const scalar relativeResidual =
-        initialResidual2 > VSMALL
-      ? Foam::sqrt(residual2/initialResidual2)
-      : 0;
+    scalar Kex = Foam::sqr(dl) * alpha;
 
-    if (relativeResidual > tolerance)
+    for (label j = 0; j < N; j++)
     {
-        WarningInFunction
-            << "Implicit biharmonic Exner filter stopped after " << iter
-            << " iterations with relative residual " << relativeResidual
-            << endl;
+        Field laplValue =
+            calculateLaplacian(returnValue, meshProj);
+
+        returnValue += Kex * laplValue;
     }
 
-    // Remove the small residual mass error from the iterative solve.
-    scalar initialIntegral = 0;
-    scalar filteredIntegral = 0;
-    scalar projectedArea = 0;
+    return returnValue;
+}
 
-    forAll(input, facei)
+template<class Field>
+inline scalar weightedDot
+(
+    const Field& a,
+    const Field& b,
+    const scalarField& Sf
+)
+{
+    return Foam::sum
+    (
+        Sf * a * b
+    );
+}
+
+
+template<class Field>
+inline Field solveBiharmonicImplicit
+(
+    const Field& value,
+    const scalar Kbi,
+    const projectedFaMesh& meshProj
+)
+{
+    const scalarField& SfProj = meshProj.S();
+
+    const label maxIter = value.size();
+    const scalar tolerance = 1e-10;
+
+    // Initial solution
+    Field x(value);
+
+    // Compute initial residual: r = b - A*x
+    Field laplValue =
+        calculateLaplacian(x, meshProj);
+
+    Field biharmonicValue =
+        calculateLaplacian(laplValue, meshProj);
+
+    Field r(-Kbi*biharmonicValue);
+
+    Field p(r);
+
+    scalar rr = weightedDot(r, r, SfProj);
+
+    const scalar rr0 = rr;
+
+    // Conjugate Gradient iterations
+for (label iter = 0; iter < maxIter; iter++)
+{
+    // Check convergence first
+    if (Foam::sqrt(rr/rr0) < tolerance)
     {
-        initialIntegral += SfProj[facei]*input[facei];
-        filteredIntegral += SfProj[facei]*filtered[facei];
-        projectedArea += SfProj[facei];
+        break;
     }
 
-    initialIntegral = returnReduce(initialIntegral, sumOp<scalar>());
-    filteredIntegral = returnReduce(filteredIntegral, sumOp<scalar>());
-    projectedArea = returnReduce(projectedArea, sumOp<scalar>());
+    Field laplP =
+        calculateLaplacian(p, meshProj);
 
-    if (Foam::mag(projectedArea) > VSMALL)
+    Field biharmonicP =
+        calculateLaplacian(laplP, meshProj);
+
+    Field Ap(p);
+
+    Ap += Kbi*biharmonicP;
+
+    scalar pAp = weightedDot(p, Ap, SfProj);
+
+    // Check positive definiteness
+    if (pAp <= 0)
     {
-        filtered +=
-            (initialIntegral - filteredIntegral)/projectedArea;
+        FatalErrorInFunction
+            << "Biharmonic CG: negative or zero pAp = "
+            << pAp
+            << exit(FatalError);
     }
 
-    return filtered;
+    scalar alphaCG = rr/pAp;
+
+    x += alphaCG*p;
+
+    r -= alphaCG*Ap;
+
+    scalar rrNew = weightedDot(r, r, SfProj);
+
+    scalar betaCG = rrNew/rr;
+
+    p = r + betaCG*p;
+
+    rr = rrNew;
+
+    Info<< "Biharmonic CG iteration: " << iter
+        << ", relative residual: "
+        << Foam::sqrt(rr/rr0)
+        << endl;
+}
+
+if (Foam::sqrt(rr/rr0) >= tolerance)
+{
+    WarningInFunction
+        << "Biharmonic CG did not converge after "
+        << maxIter
+        << " iterations. Final relative residual: "
+        << Foam::sqrt(rr/rr0)
+        << endl;
+}
+
+return x;
+
+}
+
+template<class Field>
+inline Field biharmonicFilter
+(
+    const label N,
+    const scalar alpha,
+    const Field& value,
+    const projectedFaMesh& meshProj
+)
+{
+    Field returnValue(value);
+
+    const vectorField& xFacesProj =
+        meshProj.areaCentres();
+
+    const labelList& owner =
+        meshProj.edgeOwner();
+
+    const labelList& neighbour =
+        meshProj.edgeNeighbour();
+
+    scalar dl = Foam::VGREAT;
+
+    for
+    (
+        label edgei = 0;
+        edgei < meshProj.nInternalEdges();
+        edgei++
+    )
+    {
+        scalar newdl = Foam::mag
+        (
+            xFacesProj[neighbour[edgei]]
+          - xFacesProj[owner[edgei]]
+        );
+
+        if (newdl < dl)
+        {
+            dl = newdl;
+        }
+    }
+
+    // Biharmonic coefficient
+
+    scalar Kbi = Foam::pow4(dl)*alpha;
+
+    // Implicit filtering iterations
+
+    for (label j = 0; j < N; j++)
+    {
+        returnValue =
+            solveBiharmonicImplicit
+            (
+                returnValue,
+                Kbi,
+                meshProj
+            );
+    }
+
+    return returnValue;
 }

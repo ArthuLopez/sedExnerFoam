@@ -275,7 +275,7 @@ int main(int argc, char *argv[])
                 #include "CsEqn.H"
             }
 
-            if (bed.exist())
+            if (bed.exist() && runTime.value() >= morphodynamicStartTime)
             {
                 #include "exnerEqn.H"
                 //#include "balanceMass.H"

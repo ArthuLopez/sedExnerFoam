@@ -88,23 +88,15 @@ if (filterShields)
 {
     const projectedFaMesh& meshProj = bed.aProjMesh();
 
-    if (projectedGlobalEdgeCount(meshProj) > 0)
+    if (meshProj.nInternalEdges() > 0)
     {
-        const scalar dl = projectedMinEdgeDistance(meshProj);
-        const scalar Kex = Foam::sqr(dl) * alphaShields;
 
         shields.primitiveFieldRef() = filterField
         (
             NShields,
-            Kex,
+            alphaShields,
             shields.primitiveField(),
-            meshProj,
-            meshProj.S(),
-            meshProj.areaCentres(),
-            meshProj.Le(),
-            meshProj.edgeOwner(),
-            meshProj.edgeNeighbour(),
-            shields
+            meshProj
         );
     }
 
